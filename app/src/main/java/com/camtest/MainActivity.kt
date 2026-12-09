@@ -96,6 +96,10 @@ class MainActivity : Activity() {
     private var fps = 60
     private var flashOn = false
     private var stabilize = false
+    private var eisInit = false
+    private var eisEchoLogged = false
+    private var eisOffCount = 0
+    private var eisDropped = false
     private var oisOn = false
     private var focusFx = -1f
     private var focusFy = -1f
@@ -674,8 +678,11 @@ class MainActivity : Activity() {
             toast("Camera unavailable"); return
         }
         currentChars = chars
-        stabilize = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+        val eisAvail = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
             ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+        if (!eisInit) { stabilize = eisAvail; eisInit = true }
+        else if (!eisAvail) stabilize = false
+        eisEchoLogged = false
         oisOn = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
         log("stabilize=$stabilize ois=$oisOn")
@@ -1071,6 +1078,29 @@ class MainActivity : Activity() {
 
     private val capCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(sess: CameraCaptureSession, req: CaptureRequest, res: android.hardware.camera2.TotalCaptureResult) {
+            try {
+                val echo = res.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                if (echo != null) {
+                    if (!eisEchoLogged) {
+                        eisEchoLogged = true
+                        log("EIS echo=$echo req=${if (stabilize) 1 else 0} fps=$fps")
+                    }
+                    if (echo != 0) eisOffCount = 0
+                    // HAL silently ignores EIS at 60fps on this device (echo stays OFF):
+                    // drop to 30fps so stabilization actually engages. Never mid-recording
+                    // (the recorder timestamp base is fixed at prepare time).
+                    if (stabilize && echo == 0 && fps == 60 && !eisDropped && !recording) {
+                        if (++eisOffCount >= 10) {
+                            eisDropped = true
+                            fps = 30
+                            updateQualityText()
+                            toast("EIS needs 30fps here — switched")
+                            log("EIS auto-drop 60->30 (HAL ignored EIS at 60)")
+                            applyRepeating()
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
             if (afBeepPending) {
                 val st = res.get(CaptureResult.CONTROL_AF_STATE)
                 if (st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {

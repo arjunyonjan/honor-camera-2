@@ -7,7 +7,7 @@ Video-only stock-style camera for Honor 90 (`com.honor.camera2`), built with Cam
 - Zoom pill `0.7 · 1x · 2x`: 0.7x is the physical ultra-wide lens (switches camera id mid-stream,
   also works **while recording**, like stock). Honor's logical multi-cam ids deliver no frames
   to third-party apps, so lenses are verified by an actual frame probe at startup.
-- EIS video stabilization toggle (`EIS` chip, this device has no OIS)
+- EIS video stabilization toggle (`EIS` chip, this device has no OIS); HAL echo-verified, auto-drops 60→30fps if the HAL ignores EIS at 60
 - Pause/resume while recording; front preview mirrored like stock
 - HEVC/H.264 chip (HEVC at 0.6x bitrate, auto-fallback), self-timer chip (3s/10s, tap shutter to cancel)
 - Long-press preview = AE/AF lock, tap unlocks
