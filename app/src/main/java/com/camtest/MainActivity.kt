@@ -126,6 +126,12 @@ class MainActivity : Activity() {
     private var countLeft = 0
     private var counting = false
     private var aeLocked = false
+    private var maxAf = 0
+    private var maxAe = 0
+    private var antiBandingAuto = false
+    private var faceDetectOk = false
+    private var focusSetAt = 0L
+    private var lastFaceMs = 0L
     private var recovery = 0
     private var opening = false
 
@@ -319,6 +325,13 @@ class MainActivity : Activity() {
             true
         }
 
+        val topScrim = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#99000000"), Color.TRANSPARENT))
+        }
+        root.addView(topScrim, FrameLayout.LayoutParams(-1, d(150f)))
+
         topBar = FrameLayout(this)
         root.addView(topBar, FrameLayout.LayoutParams(-1, d(124f)))
 
@@ -441,6 +454,14 @@ class MainActivity : Activity() {
 
         shutter = ShutterView(this)
         shutter.setOnClickListener { if (recording) stopRecording() else startRecording() }
+        shutter.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+            }
+            false
+        }
         footerRow.addView(shutter, FrameLayout.LayoutParams(d(76f), d(76f)))
 
         switchBtn = iv(R.drawable.ic_honor_switch, 24f)
@@ -495,9 +516,19 @@ class MainActivity : Activity() {
         (topBar.layoutParams as FrameLayout.LayoutParams).height = topBarH
 
         (preview.layoutParams as FrameLayout.LayoutParams).apply {
-            width = w
-            height = footerTop
-            topMargin = 0
+            // Cover-fit at BUFFER aspect: view aspect == buffer aspect means the
+            // identity transform cannot stretch; overflow is cropped by the
+            // screen edges (top/sides) and the black footer (bottom).
+            val areaW = w
+            val areaH = footerTop
+            val ba = bufW.toFloat() / bufH
+            var pvW = areaW
+            var pvH = (areaW / ba).toInt()
+            if (pvH < areaH) { pvH = areaH; pvW = (areaH * ba).toInt() }
+            width = pvW
+            height = pvH
+            leftMargin = (areaW - pvW) / 2
+            topMargin = (areaH - pvH) / 2
         }
 
         (footerBlack.layoutParams as FrameLayout.LayoutParams).apply {
@@ -523,7 +554,7 @@ class MainActivity : Activity() {
             leftMargin = w - d(17f) - d(48f) - d(86f); topMargin = topBarH - d(48f) + d(4f)
         }
         (timerTv.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = d(64f); topMargin = topBarH - d(38f)
+            leftMargin = w / 2 - d(28f); topMargin = topBarH - d(38f)
         }
         (pauseBtn.layoutParams as FrameLayout.LayoutParams).apply {
             leftMargin = d(24f); topMargin = topBarH - d(38f) - d(3f)
@@ -575,27 +606,12 @@ class MainActivity : Activity() {
         val chosen = best ?: return
         bufW = chosen.width; bufH = chosen.height
         try { preview.surfaceTexture?.setDefaultBufferSize(bufW, bufH) } catch (_: Exception) {}
-        updateTransform()
+        relayout()
     }
 
     private fun updateTransform() {
-        val vw = preview.width.toFloat()
-        val vh = preview.height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
-        // TextureView fills the view with the buffer (non-uniform = stretch).
-        // Undo that, then apply a uniform CENTER-CROP scale:
-        //   screen = k * (bufferPx - crop), k = cover scale.
-        // In quad space (bufferPx = q * bufDims / viewDims) that is:
-        val k = maxOf(vw / bufW, vh / bufH)
-        val sx = bufW * k / vw
-        val sy = bufH * k / vh
-        val tx = -(bufW - vw / k) / 2f * k
-        val ty = -(bufH - vh / k) / 2f * k
-        val m = Matrix()
-        m.setScale(sx, sy)
-        m.postTranslate(tx, ty)
-        if (!facingBack) m.postScale(-1f, 1f, vw / 2f, vh / 2f)
-        preview.setTransform(m)
+        preview.setTransform(Matrix())
+        preview.scaleX = if (facingBack) 1f else -1f
     }
 
     // ---------------------------------------------------------------- lenses
@@ -663,6 +679,13 @@ class MainActivity : Activity() {
         oisOn = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
         log("stabilize=$stabilize ois=$oisOn")
+        maxAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        maxAe = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        antiBandingAuto = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+            ?.contains(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO) == true
+        faceDetectOk = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+            ?.contains(CaptureResult.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true
+        log("ae caps: maxAf=$maxAf maxAe=$maxAe antiband=$antiBandingAuto face=$faceDetectOk")
         chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evLo = it.lower; evHi = it.upper }
         eisBtn.setTextColor(if (stabilize) accent else Color.WHITE)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -875,12 +898,17 @@ class MainActivity : Activity() {
     private fun buildRequest(device: CameraDevice, template: Int): CaptureRequest.Builder {
         val b = device.createCaptureRequest(template)
         previewSurface?.let { b.addTarget(it) }
-        if (recording) recordSurface?.let { b.addTarget(it) }
+        recordSurface?.let { b.addTarget(it) }  // key on the surface, not the flag: at rec-start the flag is still false
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
         if (evComp != 0) {
             try { b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evComp.coerceIn(evLo, evHi)) } catch (_: Exception) {}
         }
+        try {
+            if (antiBandingAuto) b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
+            b.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            if (faceDetectOk) b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, CaptureResult.STATISTICS_FACE_DETECT_MODE_SIMPLE)
+        } catch (_: Exception) {}
         if (aeLocked) {
             try {
                 b.set(CaptureRequest.CONTROL_AE_LOCK, true)
@@ -897,7 +925,8 @@ class MainActivity : Activity() {
                     val cy = (focusFy * rect.height()).toInt().coerceIn(h / 2, rect.height() - h / 2)
                     val mr = MeteringRectangle(
                         android.graphics.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), 1000)
-                    b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr))
+                    if (maxAf > 0) b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr))
+                    if (maxAe > 0) b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(mr))
                     b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                     if (afTrigger) {
                         b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
@@ -1003,8 +1032,10 @@ class MainActivity : Activity() {
             focusFx = (x / preview.width).coerceIn(0f, 1f)
             focusFy = (y / preview.height).coerceIn(0f, 1f)
         }
+        if (!facingBack) focusFx = 1f - focusFx
         afTrigger = true
         afBeepPending = true
+        focusSetAt = System.currentTimeMillis()
         log("tapFocus fx=$focusFx fy=$focusFy")
         // ring feedback at the tapped point (root coords)
         val half = d(36f)
@@ -1045,6 +1076,29 @@ class MainActivity : Activity() {
                 if (st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
                     afBeepPending = false
                     sfx(ToneGenerator.TONE_PROP_BEEP, 80)
+                }
+            }
+            if (faceDetectOk && !aeLocked) {
+                val now = System.currentTimeMillis()
+                val manualFresh = focusSetAt > 0 && now - focusSetAt < 4000
+                if (!manualFresh && now - lastFaceMs >= 500) {
+                    lastFaceMs = now
+                    try {
+                        val faces = res.get(CaptureResult.STATISTICS_FACES)
+                        val rect = currentChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                        if (!faces.isNullOrEmpty() && rect != null) {
+                            val f = faces.maxByOrNull { val bb = it.bounds; (bb.right - bb.left).toLong() * (bb.bottom - bb.top) }
+                            if (f != null) {
+                                val fx = ((f.bounds.left + f.bounds.right) / 2f - rect.left) / rect.width()
+                                val fy = ((f.bounds.top + f.bounds.bottom) / 2f - rect.top) / rect.height()
+                                if (abs(fx - focusFx) > 0.03f || abs(fy - focusFy) > 0.03f) {
+                                    focusFx = fx.coerceIn(0f, 1f); focusFy = fy.coerceIn(0f, 1f)
+                                    log("face AF -> $focusFx,$focusFy")
+                                    applyRepeating()
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {}
                 }
             }
         }
