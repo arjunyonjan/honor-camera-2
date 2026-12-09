@@ -84,6 +84,8 @@ class MainActivity : Activity() {
     private lateinit var switchBtn: ImageView
     private lateinit var pill: ZoomPillView
     private lateinit var timerTv: TextView
+    private lateinit var eisBtn: TextView
+    private lateinit var pauseBtn: TextView
 
     private var qres: QRes = QRes.QHD
     private var fps = 60
@@ -97,6 +99,9 @@ class MainActivity : Activity() {
     private var evComp = 0
     private var evZeroIndex = 0
     private val evHide = Runnable { if (::evSeek.isInitialized) evSeek.visibility = View.GONE }
+    private val evApply = Runnable { applyRepeating() }
+    private var evLo = -12
+    private var evHi = 12
     private var facingBack = true
 
     private var camera: CameraDevice? = null
@@ -108,6 +113,9 @@ class MainActivity : Activity() {
     private var recording = false
     private var starting = false
     private var recordStart = 0L
+    private var paused = false
+    private var pauseStart = 0L
+    private var pausedTotal = 0L
     private var recovery = 0
     private var opening = false
 
@@ -318,6 +326,37 @@ class MainActivity : Activity() {
         }
         topBar.addView(timerTv, FrameLayout.LayoutParams(-2, -2))
 
+        eisBtn = TextView(this).apply {
+            text = "EIS"
+            textSize = 11f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(accent)
+            background = GradientDrawable().apply {
+                cornerRadius = d(11f).toFloat()
+                setColor(Color.parseColor("#55000000"))
+            }
+            setPadding(d(8f), d(3f), d(8f), d(3f))
+            setOnClickListener {
+                stabilize = !stabilize
+                eisBtn.setTextColor(if (stabilize) accent else Color.WHITE)
+                log("stabilize toggle -> $stabilize")
+                applyRepeating()
+            }
+        }
+        root.addView(eisBtn, FrameLayout.LayoutParams(-2, -2))
+
+        pauseBtn = TextView(this).apply {
+            text = "\u275A\u275A"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = circleBg(Color.parseColor("#55000000"))
+            visibility = View.GONE
+            setOnClickListener { togglePause() }
+        }
+        root.addView(pauseBtn, FrameLayout.LayoutParams(d(30f), d(30f)))
+
         footerBlack = View(this).apply { setBackgroundColor(Color.BLACK) }
         root.addView(footerBlack, FrameLayout.LayoutParams(-1, d(260f)))
 
@@ -354,7 +393,8 @@ class MainActivity : Activity() {
                         evComp = prog - evZeroIndex
                         handler.removeCallbacks(evHide)
                         handler.postDelayed(evHide, 3000)
-                        applyRepeating()
+                        handler.removeCallbacks(evApply)
+                        handler.post(evApply)
                     }
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) { handler.removeCallbacks(evHide) }
@@ -417,7 +457,13 @@ class MainActivity : Activity() {
             leftMargin = w - d(17f) - d(48f) - d(86f); topMargin = topBarH - d(48f) + d(4f)
         }
         (timerTv.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = d(70f); topMargin = topBarH - d(38f)
+            leftMargin = d(64f); topMargin = topBarH - d(38f)
+        }
+        (pauseBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(24f); topMargin = topBarH - d(38f) - d(3f)
+        }
+        (eisBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(40f)
         }
 
         (pill.layoutParams as FrameLayout.LayoutParams).apply {
@@ -470,6 +516,7 @@ class MainActivity : Activity() {
         val m = Matrix()
         m.setScale(scale, scale)
         m.postTranslate(dx, dy)
+        if (!facingBack) m.postScale(-1f, 1f, vw / 2f, vh / 2f)
         preview.setTransform(m)
     }
 
@@ -538,6 +585,8 @@ class MainActivity : Activity() {
         oisOn = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
         log("stabilize=$stabilize ois=$oisOn")
+        chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)?.let { evLo = it.lower; evHi = it.upper }
+        eisBtn.setTextColor(if (stabilize) accent else Color.WHITE)
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         if (Build.VERSION.SDK_INT >= 30) {
             chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let {
@@ -752,7 +801,7 @@ class MainActivity : Activity() {
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
         if (evComp != 0) {
-            try { b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evComp) } catch (_: Exception) {}
+            try { b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evComp.coerceIn(evLo, evHi)) } catch (_: Exception) {}
         }
         // tap-to-focus: AF region only (this HAL reports maxRegions AF=1, AE=0)
         if (focusFx >= 0f) {
@@ -776,10 +825,9 @@ class MainActivity : Activity() {
             } catch (_: Exception) {}
         }
         try {
-            if (stabilize) {
-                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
-            }
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                if (stabilize) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
             if (oisOn) {
                 b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
@@ -943,7 +991,9 @@ class MainActivity : Activity() {
     }
 
     private fun switchCamera() {
-        // flip is also allowed mid-recording (recorder surface survives the lens swap)
+        // Flip needs a new orientation hint, which a running recorder cannot take;
+        // zoom lens swaps (same facing) remain allowed mid-recording.
+        if (recording) { toast("Stop recording to flip camera"); return }
         facingBack = !facingBack
         if (facingBack) {
             currentLens = mainLens0 ?: mainLens
@@ -1079,6 +1129,9 @@ class MainActivity : Activity() {
                         shutter.recording = true
                         shutter.invalidate()
                         timerTv.visibility = View.VISIBLE
+                        paused = false; pausedTotal = 0L
+                        pauseBtn.text = "\u275A\u275A"
+                        pauseBtn.visibility = View.VISIBLE
                         handler.post(timerTick)
                         log("REC ${w}x$h@$fps ${qres.label} lens=${currentLens?.id}")
                     } catch (e: Exception) {
@@ -1111,9 +1164,32 @@ class MainActivity : Activity() {
     private val timerTick = object : Runnable {
         override fun run() {
             if (!recording) return
-            val s = (System.currentTimeMillis() - recordStart) / 1000
+            val pausedMs = pausedTotal + if (paused) System.currentTimeMillis() - pauseStart else 0L
+            val s = ((System.currentTimeMillis() - recordStart - pausedMs) / 1000).coerceAtLeast(0)
             timerTv.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
             handler.postDelayed(this, 500)
+        }
+    }
+
+    private fun togglePause() {
+        val rec = recorder ?: return
+        if (!recording) return
+        try {
+            if (paused) {
+                rec.resume()
+                pausedTotal += System.currentTimeMillis() - pauseStart
+                paused = false
+                pauseBtn.text = "\u275A\u275A"
+            } else {
+                rec.pause()
+                pauseStart = System.currentTimeMillis()
+                paused = true
+                pauseBtn.text = "\u25B6"
+            }
+            log("pause=$paused")
+        } catch (e: Exception) {
+            log("pause toggle fail ${e.message}")
+            toast("Pause failed")
         }
     }
 
@@ -1145,6 +1221,8 @@ class MainActivity : Activity() {
         shutter.recording = false
         shutter.invalidate()
         timerTv.visibility = View.GONE
+        pauseBtn.visibility = View.GONE
+        paused = false
     }
 
     private fun orientationHint(): Int {
