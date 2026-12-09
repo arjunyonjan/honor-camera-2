@@ -582,12 +582,18 @@ class MainActivity : Activity() {
         val vw = preview.width.toFloat()
         val vh = preview.height.toFloat()
         if (vw <= 0f || vh <= 0f) return
-        val scale = maxOf(vw / bufW, vh / bufH)
-        val dx = (vw - bufW * scale) / 2f
-        val dy = (vh - bufH * scale) / 2f
+        // TextureView fills the view with the buffer (non-uniform = stretch).
+        // Undo that, then apply a uniform CENTER-CROP scale:
+        //   screen = k * (bufferPx - crop), k = cover scale.
+        // In quad space (bufferPx = q * bufDims / viewDims) that is:
+        val k = maxOf(vw / bufW, vh / bufH)
+        val sx = bufW * k / vw
+        val sy = bufH * k / vh
+        val tx = -(bufW - vw / k) / 2f * k
+        val ty = -(bufH - vh / k) / 2f * k
         val m = Matrix()
-        m.setScale(scale, scale)
-        m.postTranslate(dx, dy)
+        m.setScale(sx, sy)
+        m.postTranslate(tx, ty)
         if (!facingBack) m.postScale(-1f, 1f, vw / 2f, vh / 2f)
         preview.setTransform(m)
     }
@@ -987,8 +993,8 @@ class MainActivity : Activity() {
             if (m.invert(inv)) {
                 val pts = floatArrayOf(x, y)
                 inv.mapPoints(pts)
-                focusFx = (pts[0] / bufW).coerceIn(0f, 1f)
-                focusFy = (pts[1] / bufH).coerceIn(0f, 1f)
+                focusFx = (pts[0] / preview.width).coerceIn(0f, 1f)
+                focusFy = (pts[1] / preview.height).coerceIn(0f, 1f)
             } else {
                 focusFx = (x / preview.width).coerceIn(0f, 1f)
                 focusFy = (y / preview.height).coerceIn(0f, 1f)
