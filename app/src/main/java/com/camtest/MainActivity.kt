@@ -488,8 +488,8 @@ class MainActivity : Activity() {
 
         (preview.layoutParams as FrameLayout.LayoutParams).apply {
             width = w
-            height = footerTop - topBarH
-            topMargin = topBarH
+            height = footerTop
+            topMargin = 0
         }
 
         (footerBlack.layoutParams as FrameLayout.LayoutParams).apply {
@@ -521,13 +521,13 @@ class MainActivity : Activity() {
             leftMargin = d(24f); topMargin = topBarH - d(38f) - d(3f)
         }
         (eisBtn.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(40f)
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(52f)
         }
         (codecBtn.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(68f)
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(80f)
         }
         (timerBtn.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(96f)
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(108f)
         }
 
         (pill.layoutParams as FrameLayout.LayoutParams).apply {

@@ -3,7 +3,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera" android:required="true" />
-    <application android:label="Honor Camera 2" android:theme="@android:style/Theme.Material.NoActionBar">
+    <application android:label="Honor Camera 2" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:theme="@android:style/Theme.Material.NoActionBar">
         <activity
             android:name="com.camtest.MainActivity"
             android:exported="true"
