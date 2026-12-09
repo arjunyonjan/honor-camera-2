@@ -103,6 +103,7 @@ class MainActivity : Activity() {
     private var recording = false
     private var recordStart = 0L
     private var recovery = 0
+    private var opening = false
 
     private var zoomMin = 1f
     private var zoomMax = 8f
@@ -457,6 +458,8 @@ class MainActivity : Activity() {
 
     private fun openCamera() {
         if (!lensesVerified) return
+        if (opening) return
+        opening = true
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         recovery = 0
         val lens = currentLens ?: mainLens ?: run { toast("No camera"); return }
@@ -484,20 +487,24 @@ class MainActivity : Activity() {
             @Suppress("MissingPermission")
             getSystemService(CameraManager::class.java).openCamera(lens.id, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
+                    opening = false
                     camera = device
                     if (recording) createRecordSession() else createPreviewSession()
                 }
                 override fun onDisconnected(device: CameraDevice) {
+                    opening = false
                     device.close(); camera = null
                     fallbackLens(lens.id)
                 }
                 override fun onError(device: CameraDevice, error: Int) {
+                    opening = false
                     log("camera error $error on ${lens.id}")
                     device.close(); camera = null
                     fallbackLens(lens.id)
                 }
             }, handler)
         } catch (e: Exception) {
+            opening = false
             log("openCamera fail ${e.message}")
         }
     }
@@ -616,6 +623,7 @@ class MainActivity : Activity() {
         val rsurf = recordSurface ?: return
         try { session?.close() } catch (_: Exception) {}
         session = null
+        try {
         device.createCaptureSession(listOf(psurf, rsurf), object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(sess: CameraCaptureSession) {
                 session = sess
@@ -632,6 +640,9 @@ class MainActivity : Activity() {
                 stopRecording()
             }
         }, handler)
+        } catch (e: Exception) {
+            log("record session create fail ${e.javaClass.simpleName} ${e.message}")
+        }
     }
 
     private fun createPreviewSession() {
@@ -639,6 +650,7 @@ class MainActivity : Activity() {
         val psurf = previewSurface ?: return
         try { session?.close() } catch (_: Exception) {}
         session = null
+        try {
         device.createCaptureSession(listOf(psurf), object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(sess: CameraCaptureSession) {
                 session = sess
@@ -654,6 +666,9 @@ class MainActivity : Activity() {
                 downgrade()
             }
         }, handler)
+        } catch (e: Exception) {
+            log("preview session create fail ${e.javaClass.simpleName} ${e.message}")
+        }
     }
 
     private fun downgrade() {
