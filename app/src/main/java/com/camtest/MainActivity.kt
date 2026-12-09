@@ -40,6 +40,7 @@ import android.view.animation.AlphaAnimation
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
 import android.widget.TextView
 import java.io.File
 import java.text.SimpleDateFormat
@@ -92,6 +93,10 @@ class MainActivity : Activity() {
     private var focusFx = -1f
     private var focusFy = -1f
     private var afTrigger = false
+    private lateinit var evSeek: SeekBar
+    private var evComp = 0
+    private var evZeroIndex = 0
+    private val evHide = Runnable { if (::evSeek.isInitialized) evSeek.visibility = View.GONE }
     private var facingBack = true
 
     private var camera: CameraDevice? = null
@@ -248,11 +253,39 @@ class MainActivity : Activity() {
         }
         root.addView(focusRing, FrameLayout.LayoutParams(d(72f), d(72f)))
 
+        var downX = 0f; var downY = 0f; var downAt = 0L; var single = true
+        var startSpan = 0f; var startLevel = 1f
+        fun spanOf(ev: android.view.MotionEvent): Float =
+            Math.hypot((ev.getX(0) - ev.getX(1)).toDouble(), (ev.getY(0) - ev.getY(1)).toDouble()).toFloat()
         preview.setOnTouchListener { _, ev ->
-            if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
-                tapFocus(ev.x, ev.y)
-                true
-            } else false
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x; downY = ev.y
+                    downAt = android.os.SystemClock.uptimeMillis(); single = true
+                    true
+                }
+                android.view.MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (ev.pointerCount == 2) {
+                        single = false
+                        startSpan = spanOf(ev); startLevel = currentDisplayLevel()
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (ev.pointerCount == 2 && startSpan > 0f) {
+                        applyPinchLevel(startLevel * spanOf(ev) / startSpan)
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    val quick = android.os.SystemClock.uptimeMillis() - downAt < 300
+                    val still = Math.hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) < d(24f)
+                    if (single && quick && still) tapFocus(ev.x, ev.y)
+                    single = false; startSpan = 0f
+                    true
+                }
+                else -> true
+            }
         }
 
         topBar = FrameLayout(this)
@@ -309,6 +342,24 @@ class MainActivity : Activity() {
         switchBtn.setOnClickListener { switchCamera() }
         footerRow.addView(switchBtn, FrameLayout.LayoutParams(d(48f), d(48f)))
 
+
+        evSeek = SeekBar(this).apply {
+            max = 48
+            visibility = View.GONE
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, prog: Int, fromUser: Boolean) {
+                    if (fromUser) {
+                        evComp = prog - evZeroIndex
+                        handler.removeCallbacks(evHide)
+                        handler.postDelayed(evHide, 3000)
+                        applyRepeating()
+                    }
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) { handler.removeCallbacks(evHide) }
+                override fun onStopTrackingTouch(sb: SeekBar?) { handler.postDelayed(evHide, 3000) }
+            })
+        }
+        root.addView(evSeek, FrameLayout.LayoutParams(d(220f), d(40f)))
 
         pill = ZoomPillView(this)
         root.addView(pill, FrameLayout.LayoutParams(d(120f), d(26f)))
@@ -370,6 +421,9 @@ class MainActivity : Activity() {
         (pill.layoutParams as FrameLayout.LayoutParams).apply {
             leftMargin = w / 2 - d(60f); topMargin = footerTop - d(46f)
         }
+        (evSeek.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = w / 2 - d(110f); topMargin = footerTop - d(94f)
+        }
 
         root.post { updateTransform() }
     }
@@ -380,16 +434,24 @@ class MainActivity : Activity() {
         val chars = currentChars ?: return
         val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(SurfaceTexture::class.java) ?: return
-        val portrait = isPortrait()
-        val wantW = if (portrait) 720 else 1280
-        val wantH = if (portrait) 1280 else 720
+        val vw = preview.width; val vh = preview.height
+        val targetAspect = if (vw > 0 && vh > 0) vw.toDouble() / vh else {
+            val dm = resources.displayMetrics
+            if (isPortrait()) dm.widthPixels.toDouble() / (dm.heightPixels * 0.71)
+            else dm.widthPixels.toDouble() / dm.heightPixels
+        }
         var best: Size? = null
-        var bestScore = Double.MAX_VALUE
+        var bestDiff = Double.MAX_VALUE
+        var bestArea = -1L
         for (s in sizes) {
             if (s.width > 1920 || s.height > 1920) continue
-            val score = abs(s.width.toDouble() / s.height - wantW.toDouble() / wantH) * 1000 + abs(s.width - wantW) * 0.01
-            if (score < bestScore) { bestScore = score; best = s }
+            val diff = abs(s.width.toDouble() / s.height - targetAspect)
+            val area = s.width.toLong() * s.height
+            if (diff < bestDiff - 0.03 || (abs(diff - bestDiff) <= 0.03 && area > bestArea)) {
+                bestDiff = diff; bestArea = area; best = s
+            }
         }
+        log("previewBuf pick ${best?.width}x${best?.height} viewAspect=$targetAspect diff=$bestDiff")
         val chosen = best ?: return
         bufW = chosen.width; bufH = chosen.height
         try { preview.surfaceTexture?.setDefaultBufferSize(bufW, bufH) } catch (_: Exception) {}
@@ -686,6 +748,9 @@ class MainActivity : Activity() {
         if (recording) recordSurface?.let { b.addTarget(it) }
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        if (evComp != 0) {
+            try { b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evComp) } catch (_: Exception) {}
+        }
         // tap-to-focus: AF region only (this HAL reports maxRegions AF=1, AE=0)
         if (focusFx >= 0f) {
             try {
@@ -736,6 +801,55 @@ class MainActivity : Activity() {
         return b
     }
 
+    private fun currentDisplayLevel(): Float =
+        if (facingBack && ultraLens != null && currentLens?.id == ultraLens?.id) 0.7f * zoom else zoom
+
+    private fun applyPinchLevel(level: Float) {
+        if (!facingBack) {
+            val lens = currentLens ?: return
+            zoom = level.coerceIn(maxOf(lens.zMin, 0.5f), lens.zMax)
+            zoomLevel = zoom
+            applyRepeating(); setPillActive()
+            return
+        }
+        val ultra = ultraLens
+        val main = mainLens0
+        val minL = if (ultra != null) 0.7f else 1f
+        val maxL = main?.zMax ?: 8f
+        val l = level.coerceIn(minL, maxL)
+        zoomLevel = l
+        if (l < 0.95f && ultra != null) {
+            zoom = (l / 0.7f).coerceIn(1f, 1.45f)
+            if (currentLens?.id != ultra.id) { currentLens = ultra; closeCameraOnly(); openCamera() }
+            else applyRepeating()
+        } else if (main != null) {
+            zoom = l.coerceIn(1f, main.zMax)
+            if (currentLens?.id != main.id) { currentLens = main; closeCameraOnly(); openCamera() }
+            else applyRepeating()
+        }
+        setPillActive()
+    }
+
+    private fun showEvSlider() {
+        try {
+            val chars = currentChars ?: return
+            val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: return
+            val stepR = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) ?: return
+            if (stepR.denominator == 0) return
+            val step = stepR.numerator.toFloat() / stepR.denominator
+            if (step == 0f) return
+            val totalSteps = ((range.upper - range.lower).toFloat() / step).toInt()
+            if (totalSteps <= 0) return
+            evZeroIndex = ((-range.lower).toFloat() / step).toInt()
+            evSeek.max = totalSteps
+            evSeek.progress = (evComp + evZeroIndex).coerceIn(0, totalSteps)
+            evSeek.visibility = View.VISIBLE
+            handler.removeCallbacks(evHide)
+            handler.postDelayed(evHide, 3500)
+            log("ev slider range=${range.lower}..${range.upper} step=$step zero=$evZeroIndex comp=$evComp")
+        } catch (_: Exception) {}
+    }
+
     private fun tapFocus(x: Float, y: Float) {
         try {
             val m = Matrix()
@@ -775,6 +889,7 @@ class MainActivity : Activity() {
         }
         focusRing.startAnimation(fade)
         applyRepeating()
+        showEvSlider()
     }
 
     private fun applyRepeating() {
@@ -1132,7 +1247,7 @@ class MainActivity : Activity() {
             canvas.drawRoundRect(r, h / 2, h / 2, bgPaint)
             if (levels.isEmpty()) return
             val itemW = width.toFloat() / levels.size
-            val i = levels.indexOfFirst { abs(it - active) < 0.01f }
+            val i = if (levels.isEmpty()) -1 else levels.indices.minByOrNull { abs(levels[it] - active) } ?: -1
             if (i >= 0) {
                 val pad = d(3f).toFloat()
                 r.set(i * itemW + pad, pad, (i + 1) * itemW - pad, h - pad)
@@ -1141,7 +1256,7 @@ class MainActivity : Activity() {
             val fm = textPaint.fontMetrics
             val ty = h / 2 - (fm.ascent + fm.descent) / 2
             levels.forEachIndexed { idx, lv ->
-                textPaint.color = if (abs(lv - active) < 0.01f) accent else Color.WHITE
+                textPaint.color = if (idx == i) accent else Color.WHITE
                 canvas.drawText(label(lv), idx * itemW + itemW / 2, ty, textPaint)
             }
         }
