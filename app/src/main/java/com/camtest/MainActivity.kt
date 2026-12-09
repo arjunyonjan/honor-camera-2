@@ -1,0 +1,1164 @@
+package com.camtest
+
+import android.Manifest
+import android.app.Activity
+import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.SurfaceTexture
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Range
+import android.util.Size
+import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.animation.AlphaAnimation
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.abs
+
+enum class QRes(val label: String, val long: Int, val short: Int) {
+    UHD("4K", 3840, 2160),
+    QHD("2K", 2560, 1440),
+    FHD("FHD", 1920, 1080)
+}
+
+private data class Lens(
+    val id: String,
+    val focal: Float,
+    val area: Long,
+    val maxOut: Int,
+    val zMin: Float,
+    val zMax: Float
+)
+
+class MainActivity : Activity() {
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val accent = Color.rgb(244, 180, 62)
+    private val red = Color.rgb(230, 69, 58)
+
+    private lateinit var root: FrameLayout
+    private lateinit var preview: TextureView
+    private lateinit var focusRing: View
+    private lateinit var topBar: FrameLayout
+    private lateinit var flashBtn: ImageView
+    private lateinit var qualWrap: LinearLayout
+    private lateinit var resTv: TextView
+    private lateinit var fpsTv: TextView
+    private lateinit var footerBlack: View
+    private lateinit var footerRow: FrameLayout
+    private lateinit var thumb: ImageView
+    private lateinit var shutter: ShutterView
+    private lateinit var switchBtn: ImageView
+    private lateinit var pill: ZoomPillView
+    private lateinit var timerTv: TextView
+
+    private var qres: QRes = QRes.QHD
+    private var fps = 60
+    private var flashOn = false
+    private var stabilize = false
+    private var oisOn = false
+    private var focusFx = -1f
+    private var focusFy = -1f
+    private var afTrigger = false
+    private var facingBack = true
+
+    private var camera: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private var previewSurface: Surface? = null
+    private var recordSurface: Surface? = null
+    private var recorder: MediaRecorder? = null
+    private var mediaUri: Uri? = null
+    private var recording = false
+    private var recordStart = 0L
+    private var recovery = 0
+
+    private var zoomMin = 1f
+    private var zoomMax = 8f
+    private var zoom = 1f
+    private var zoomLevel = 1f
+
+    private var bufW = 720
+    private var bufH = 1280
+    private var sensorOrientation = 90
+
+    private var mainLens: Lens? = null
+    private var ultraLens: Lens? = null
+    private val verifiedUltra = mutableSetOf<String>()
+    private var lensesVerified = false
+    private var mainLens0: Lens? = null
+    private var currentLens: Lens? = null
+    private lateinit var logFile: File
+
+    private fun log(m: String) {
+        try { logFile.appendText(m + "\n") } catch (_: Exception) {}
+    }
+
+    private val dp: Float get() = resources.displayMetrics.density
+    private fun d(v: Float) = (v * dp).toInt()
+
+    private fun isPortrait() = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+
+    // ---------------------------------------------------------------- lifecycle
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val dir = getExternalFilesDir(null) ?: filesDir
+        dir.mkdirs()
+        logFile = File(dir, "result.txt")
+        Thread.setDefaultUncaughtExceptionHandler { _, e ->
+            try { File(dir, "crash.txt").writeText(e.stackTraceToString()) } catch (_: Exception) {}
+            android.os.Process.killProcess(android.os.Process.myPid())
+        }
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        buildUi()
+        hideSystemBars()
+        scanLenses()
+        verifyUltraWide()
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 42)
+        }
+    }
+
+    private fun hideSystemBars() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false)
+                window.decorView.windowInsetsController?.let {
+                    it.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION)
+            }
+        } catch (_: Exception) {}
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    override fun onRequestPermissionsResult(rq: Int, perms: Array<out String>, res: IntArray) {
+        super.onRequestPermissionsResult(rq, perms, res)
+        if (rq == 42 && res.isNotEmpty() && res[0] == PackageManager.PERMISSION_GRANTED) verifyUltraWide()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (preview.isAvailable && camera == null) openCamera()
+    }
+
+    override fun onPause() {
+        teardown()
+        super.onPause()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        relayout()
+        if (!recording) {
+            setupPreviewBuffer()
+            rebuildSession()
+        }
+    }
+
+    override fun onDestroy() {
+        teardown()
+        super.onDestroy()
+    }
+
+    // ---------------------------------------------------------------- UI
+
+    private fun iv(icon: Int, sizeDp: Float): ImageView = ImageView(this).apply {
+        setImageResource(icon)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        setColorFilter(Color.WHITE)
+    }
+
+    private fun circleBg(color: Int) = GradientDrawable().apply {
+        shape = GradientDrawable.OVAL
+        setColor(color)
+    }
+
+    private fun buildUi() {
+        root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+        setContentView(root)
+
+        preview = TextureView(this)
+        root.addView(preview, FrameLayout.LayoutParams(-1, -1))
+        preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                setupPreviewBuffer()
+                previewSurface = Surface(st)
+                openCamera()
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = updateTransform()
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                teardown()
+                previewSurface = null
+                return true
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+
+
+        focusRing = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setStroke(d(2f), accent)
+                setColor(Color.TRANSPARENT)
+            }
+            visibility = View.GONE
+        }
+        root.addView(focusRing, FrameLayout.LayoutParams(d(72f), d(72f)))
+
+        preview.setOnTouchListener { _, ev ->
+            if (ev.action == android.view.MotionEvent.ACTION_DOWN) {
+                tapFocus(ev.x, ev.y)
+                true
+            } else false
+        }
+
+        topBar = FrameLayout(this)
+        root.addView(topBar, FrameLayout.LayoutParams(-1, d(124f)))
+
+        flashBtn = iv(R.drawable.ic_honor_flash_off, 26f)
+        flashBtn.setOnClickListener {
+            flashOn = !flashOn
+            flashBtn.setColorFilter(if (flashOn) accent else Color.WHITE)
+            applyRepeating()
+        }
+        topBar.addView(flashBtn, FrameLayout.LayoutParams(d(26f), d(26f)))
+
+        qualWrap = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        resTv = qualText().apply { setOnClickListener { cycleRes() } }
+        fpsTv = qualText().apply { setOnClickListener { cycleFps() } }
+        val dot = View(this).apply { setBackgroundColor(Color.WHITE) }
+        qualWrap.addView(resTv, LinearLayout.LayoutParams(d(40f), d(40f)))
+        qualWrap.addView(dot, LinearLayout.LayoutParams(d(3f), d(3f)).apply { marginStart = d(1f); marginEnd = d(1f) })
+        qualWrap.addView(fpsTv, LinearLayout.LayoutParams(d(40f), d(40f)))
+        topBar.addView(qualWrap, FrameLayout.LayoutParams(d(86f), d(40f)))
+
+
+        timerTv = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            visibility = View.GONE
+        }
+        topBar.addView(timerTv, FrameLayout.LayoutParams(-2, -2))
+
+        footerBlack = View(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(footerBlack, FrameLayout.LayoutParams(-1, d(260f)))
+
+        footerRow = FrameLayout(this)
+        root.addView(footerRow, FrameLayout.LayoutParams(-1, d(110f)))
+
+        thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setImageResource(R.drawable.ic_gallery_glyph)
+            setPadding(d(13f), d(13f), d(13f), d(13f))
+            background = circleBg(Color.parseColor("#26FFFFFF"))
+            clipToOutline = true
+        }
+        thumb.setOnClickListener { openGallery() }
+        footerRow.addView(thumb, FrameLayout.LayoutParams(d(48f), d(48f)))
+
+        shutter = ShutterView(this)
+        shutter.setOnClickListener { if (recording) stopRecording() else startRecording() }
+        footerRow.addView(shutter, FrameLayout.LayoutParams(d(76f), d(76f)))
+
+        switchBtn = iv(R.drawable.ic_honor_switch, 24f)
+        switchBtn.background = circleBg(Color.parseColor("#26FFFFFF"))
+        switchBtn.setPadding(d(12f), d(12f), d(12f), d(12f))
+        switchBtn.setOnClickListener { switchCamera() }
+        footerRow.addView(switchBtn, FrameLayout.LayoutParams(d(48f), d(48f)))
+
+
+        pill = ZoomPillView(this)
+        root.addView(pill, FrameLayout.LayoutParams(d(120f), d(26f)))
+
+        updateQualityText()
+        relayout()
+    }
+
+    private fun qualText() = TextView(this).apply {
+        setTextColor(Color.WHITE)
+        textSize = 14f
+        typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        gravity = Gravity.CENTER
+        isSingleLine = true
+    }
+
+    private fun relayout() {
+        val w = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = root.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val portrait = h >= w
+        val footerH = if (portrait) d(160f) else d(110f)
+        val footerTop = h - footerH
+        val topBarH = if (portrait) d(124f) else d(56f)
+
+        (topBar.layoutParams as FrameLayout.LayoutParams).height = topBarH
+
+        (preview.layoutParams as FrameLayout.LayoutParams).apply {
+            width = w
+            height = footerTop - topBarH
+            topMargin = topBarH
+        }
+
+        (footerBlack.layoutParams as FrameLayout.LayoutParams).apply {
+            width = w; height = footerH; topMargin = footerTop
+        }
+        (footerRow.layoutParams as FrameLayout.LayoutParams).apply {
+            width = w; height = d(110f); topMargin = footerTop + (footerH - d(110f)) / 2
+        }
+        (footerRow.getChildAt(0).layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(60f); topMargin = d(31f)
+        }
+        (shutter.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = w / 2 - d(38f); topMargin = d(17f)
+        }
+        (footerRow.getChildAt(2).layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = w - d(60f) - d(48f); topMargin = d(31f)
+        }
+
+        (flashBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(28f); topMargin = topBarH - d(48f) + d(11f)
+        }
+        (qualWrap.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = w - d(17f) - d(48f) - d(86f); topMargin = topBarH - d(48f) + d(4f)
+        }
+        (timerTv.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(70f); topMargin = topBarH - d(38f)
+        }
+
+        (pill.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = w / 2 - d(60f); topMargin = footerTop - d(46f)
+        }
+
+        root.post { updateTransform() }
+    }
+
+    // ---------------------------------------------------------------- preview
+
+    private fun setupPreviewBuffer() {
+        val chars = currentChars ?: return
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(SurfaceTexture::class.java) ?: return
+        val portrait = isPortrait()
+        val wantW = if (portrait) 720 else 1280
+        val wantH = if (portrait) 1280 else 720
+        var best: Size? = null
+        var bestScore = Double.MAX_VALUE
+        for (s in sizes) {
+            if (s.width > 1920 || s.height > 1920) continue
+            val score = abs(s.width.toDouble() / s.height - wantW.toDouble() / wantH) * 1000 + abs(s.width - wantW) * 0.01
+            if (score < bestScore) { bestScore = score; best = s }
+        }
+        val chosen = best ?: return
+        bufW = chosen.width; bufH = chosen.height
+        try { preview.surfaceTexture?.setDefaultBufferSize(bufW, bufH) } catch (_: Exception) {}
+        updateTransform()
+    }
+
+    private fun updateTransform() {
+        val vw = preview.width.toFloat()
+        val vh = preview.height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        val scale = maxOf(vw / bufW, vh / bufH)
+        val dx = (vw - bufW * scale) / 2f
+        val dy = (vh - bufH * scale) / 2f
+        val m = Matrix()
+        m.setScale(scale, scale)
+        m.postTranslate(dx, dy)
+        preview.setTransform(m)
+    }
+
+    // ---------------------------------------------------------------- lenses
+
+    private var currentChars: CameraCharacteristics? = null
+
+    private fun scanLenses() {
+        try {
+            val cm = getSystemService(CameraManager::class.java)
+            val candidates = (cm.cameraIdList.toList() + listOf("2", "3", "4", "5")).distinct()
+            val all = candidates.mapNotNull { id ->
+                val c = try { cm.getCameraCharacteristics(id) } catch (e: Exception) { return@mapNotNull null }
+                val px = c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val maxOut = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(android.media.MediaRecorder::class.java)?.maxOfOrNull { maxOf(it.width, it.height) } ?: 0
+                var zMin = 1f
+                var zMax = 8f
+                if (Build.VERSION.SDK_INT >= 30) {
+                    c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zMin = it.lower; zMax = it.upper }
+                } else {
+                    zMax = c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 8f
+                }
+                log("cand $id z$zMin-$zMax maxOut$maxOut")
+                Lens(id, 0f, px?.let { it.width.toLong() * it.height } ?: 0L, maxOut, zMin, zMax)
+            }
+            mainLens0 = all.firstOrNull { it.id == "0" } ?: all.firstOrNull()
+            // Physical ultra-wide: streams real frames but is NOT in cameraIdList on Honor.
+            // Logical multi-cams (4/5) report zoom<1x yet deliver no frames -> excluded by probe.
+            ultraLens = all.filter { it.id in verifiedUltra && it.id != mainLens0?.id && it.id != "1" && it.maxOut >= 1920 }
+                .maxByOrNull { it.maxOut }
+            mainLens = mainLens0
+            if (currentLens?.id != ultraLens?.id) currentLens = mainLens0
+            log("MAIN=${mainLens?.id} ULTRA=${ultraLens?.id} verified=$verifiedUltra")
+            pill.setLevels(levels())
+            setPillActive()
+        } catch (e: Exception) {
+            log("scanLenses fail ${e.message}")
+        }
+    }
+
+    private fun levels(): List<Float> {
+        val out = mutableListOf<Float>()
+        if (facingBack && ultraLens != null) out.add(0.7f)
+        out.add(1f)
+        val main = mainLens0 ?: currentLens
+        if ((main?.zMax ?: 8f) >= 2f) out.add(2f)
+        return out
+    }
+
+    private fun openCamera() {
+        if (!lensesVerified) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        recovery = 0
+        val lens = currentLens ?: mainLens ?: run { toast("No camera"); return }
+        val chars = try {
+            getSystemService(CameraManager::class.java).getCameraCharacteristics(lens.id)
+        } catch (e: Exception) {
+            toast("Camera unavailable"); return
+        }
+        currentChars = chars
+        stabilize = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            ?.contains(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+        oisOn = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        log("stabilize=$stabilize ois=$oisOn")
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        if (Build.VERSION.SDK_INT >= 30) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let {
+                zoomMin = it.lower; zoomMax = it.upper
+            }
+        } else {
+            zoomMax = chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 8f
+        }
+        setupPreviewBuffer()
+        try {
+            @Suppress("MissingPermission")
+            getSystemService(CameraManager::class.java).openCamera(lens.id, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    camera = device
+                    if (recording) createRecordSession() else createPreviewSession()
+                }
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close(); camera = null
+                    fallbackLens(lens.id)
+                }
+                override fun onError(device: CameraDevice, error: Int) {
+                    log("camera error $error on ${lens.id}")
+                    device.close(); camera = null
+                    fallbackLens(lens.id)
+                }
+            }, handler)
+        } catch (e: Exception) {
+            log("openCamera fail ${e.message}")
+        }
+    }
+
+    private fun fallbackLens(failedId: String) {
+        if (failedId == "0") { toast("Camera failed"); return }
+        log("fallback 0 from $failedId")
+        verifiedUltra.remove(failedId)
+        if (ultraLens?.id == failedId) ultraLens = null
+        mainLens = mainLens0
+        currentLens = mainLens0
+        zoom = 1f; zoomLevel = 1f
+        pill.setLevels(levels())
+        setPillActive()
+        openCamera()
+    }
+
+    /**
+     * A camera id can be "readable" and even "openable" yet deliver no frames
+     * (Honor's logical multi-cam does exactly that to third-party apps).
+     * So we only ever use a lens after it has proven it streams real frames.
+     */
+    private fun probeLens(id: String, done: (Boolean) -> Unit) {
+        var finished = false
+        var reader: android.media.ImageReader? = null
+        fun finish(ok: Boolean, dev: CameraDevice?) {
+            if (finished) return
+            finished = true
+            try { dev?.close() } catch (_: Exception) {}
+            try { reader?.close() } catch (_: Exception) {}
+            log("probeFrames $id -> $ok")
+            if (ok) verifiedUltra.add(id)
+            getSharedPreferences("cam", 0).edit().putBoolean("ok_$id", ok).apply()
+            handler.post { done(ok) }
+        }
+        try {
+            @Suppress("MissingPermission")
+            getSystemService(CameraManager::class.java).openCamera(id, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    try {
+                        val r = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.YUV_420_888, 2)
+                        reader = r
+                        var frames = 0
+                        r.setOnImageAvailableListener({ rd ->
+                            val img = try { rd.acquireLatestImage() } catch (e: Exception) { null }
+                            if (img != null) {
+                                img.close()
+                                frames++
+                                if (frames >= 3) finish(true, device)
+                            }
+                        }, handler)
+                        device.createCaptureSession(listOf(r.surface), object : CameraCaptureSession.StateCallback() {
+                            override fun onConfigured(sess: CameraCaptureSession) {
+                                try {
+                                    val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                                    b.addTarget(r.surface)
+                                    sess.setRepeatingRequest(b.build(), null, handler)
+                                } catch (e: Exception) { finish(false, device) }
+                            }
+                            override fun onConfigureFailed(sess: CameraCaptureSession) { finish(false, device) }
+                        }, handler)
+                        handler.postDelayed({ finish(false, device) }, 1500)
+                    } catch (e: Exception) { finish(false, device) }
+                }
+                override fun onDisconnected(device: CameraDevice) { finish(false, device) }
+                override fun onError(device: CameraDevice, error: Int) { finish(false, device) }
+            }, handler)
+        } catch (e: Exception) {
+            log("probeFrames $id openfail ${e.javaClass.simpleName}")
+            finish(false, null)
+        }
+    }
+
+    /** Runs once per id, then rebuilds the lens choice. */
+    private fun verifyUltraWide() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        val prefs = getSharedPreferences("cam", 0)
+        val toTest = listOf("2", "3", "4", "5").filter { id ->
+            if (prefs.contains("ok_$id")) {
+                if (prefs.getBoolean("ok_$id", false)) verifiedUltra.add(id)
+                false
+            } else true
+        }
+        fun step(rest: List<String>) {
+            if (rest.isEmpty()) {
+                lensesVerified = true
+                scanLenses()
+                closeCameraOnly()
+                openCamera()
+                return
+            }
+            probeLens(rest.first()) { step(rest.drop(1)) }
+        }
+        step(toTest)
+    }
+
+    private fun closeCameraOnly() {
+        try { session?.close() } catch (_: Exception) {}
+        session = null
+        try { camera?.close() } catch (_: Exception) {}
+        camera = null
+    }
+
+    private fun rebuildSession() {
+        if (camera != null && previewSurface != null) createPreviewSession()
+    }
+
+    /**
+     * Rebuilds a (preview + recorder) session on the current lens WITHOUT
+     * touching the running MediaRecorder. Used after a mid-recording lens swap:
+     * frames pause for the gap, then flow again into the same file.
+     */
+    private fun createRecordSession() {
+        val device = camera ?: return
+        val psurf = previewSurface ?: return
+        val rsurf = recordSurface ?: return
+        try { session?.close() } catch (_: Exception) {}
+        session = null
+        device.createCaptureSession(listOf(psurf, rsurf), object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(sess: CameraCaptureSession) {
+                session = sess
+                try {
+                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), null, handler)
+                    log("record session ok ${currentLens?.id} (recorder kept running)")
+                } catch (e: Exception) {
+                    log("record session repeating fail ${e.message}")
+                }
+            }
+            override fun onConfigureFailed(sess: CameraCaptureSession) {
+                log("record session CONFIG FAILED ${currentLens?.id}")
+                toast("Lens not supported for recording here")
+                stopRecording()
+            }
+        }, handler)
+    }
+
+    private fun createPreviewSession() {
+        val device = camera ?: return
+        val psurf = previewSurface ?: return
+        try { session?.close() } catch (_: Exception) {}
+        session = null
+        device.createCaptureSession(listOf(psurf), object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(sess: CameraCaptureSession) {
+                session = sess
+                try {
+                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_PREVIEW).build(), null, handler)
+                    log("preview ok ${currentLens?.id} buf ${bufW}x$bufH ${qres.label}@$fps")
+                } catch (e: Exception) {
+                    log("repeating fail ${e.message}")
+                }
+            }
+            override fun onConfigureFailed(sess: CameraCaptureSession) {
+                log("preview configure FAILED ${currentLens?.id} ${qres.label}@$fps")
+                downgrade()
+            }
+        }, handler)
+    }
+
+    private fun downgrade() {
+        if (recovery >= 2) { toast("Camera mode unsupported"); return }
+        recovery++
+        if (fps == 60) { fps = 30; toast("60 fps unsupported here — using 30") }
+        else if (qres != QRes.FHD) { qres = QRes.FHD; toast("Resolution unsupported here — using FHD") }
+        updateQualityText()
+        createPreviewSession()
+    }
+
+    private fun buildRequest(device: CameraDevice, template: Int): CaptureRequest.Builder {
+        val b = device.createCaptureRequest(template)
+        previewSurface?.let { b.addTarget(it) }
+        if (recording) recordSurface?.let { b.addTarget(it) }
+        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(fps, fps))
+        // tap-to-focus: AF region only (this HAL reports maxRegions AF=1, AE=0)
+        if (focusFx >= 0f) {
+            try {
+                currentChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { rect ->
+                    val w = rect.width() / 6
+                    val h = rect.height() / 6
+                    val cx = (focusFx * rect.width()).toInt().coerceIn(w / 2, rect.width() - w / 2)
+                    val cy = (focusFy * rect.height()).toInt().coerceIn(h / 2, rect.height() - h / 2)
+                    val mr = MeteringRectangle(
+                        android.graphics.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), 1000)
+                    b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(mr))
+                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                    if (afTrigger) {
+                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                        afTrigger = false
+                    } else {
+                        b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        try {
+            if (stabilize) {
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                    CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON)
+            }
+            if (oisOn) {
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                    CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+        } catch (_: Exception) {}
+        if (flashOn) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+        } else {
+            currentChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { rect ->
+                val factor = 1f / zoom
+                val cw = rect.width() * factor
+                val ch = rect.height() * factor
+                val cx = rect.centerX(); val cy = rect.centerY()
+                b.set(CaptureRequest.SCALER_CROP_REGION,
+                    android.graphics.Rect((cx - cw / 2).toInt(), (cy - ch / 2).toInt(), (cx + cw / 2).toInt(), (cy + ch / 2).toInt()))
+            }
+        }
+        return b
+    }
+
+    private fun tapFocus(x: Float, y: Float) {
+        try {
+            val m = Matrix()
+            preview.getTransform(m)
+            val inv = Matrix()
+            if (m.invert(inv)) {
+                val pts = floatArrayOf(x, y)
+                inv.mapPoints(pts)
+                focusFx = (pts[0] / bufW).coerceIn(0f, 1f)
+                focusFy = (pts[1] / bufH).coerceIn(0f, 1f)
+            } else {
+                focusFx = (x / preview.width).coerceIn(0f, 1f)
+                focusFy = (y / preview.height).coerceIn(0f, 1f)
+            }
+        } catch (_: Exception) {
+            focusFx = (x / preview.width).coerceIn(0f, 1f)
+            focusFy = (y / preview.height).coerceIn(0f, 1f)
+        }
+        afTrigger = true
+        log("tapFocus fx=$focusFx fy=$focusFy")
+        // ring feedback at the tapped point (root coords)
+        val half = d(36f)
+        (focusRing.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = preview.left + x.toInt() - half
+            topMargin = preview.top + y.toInt() - half
+        }
+        focusRing.visibility = View.VISIBLE
+        focusRing.alpha = 1f
+        val fade = AlphaAnimation(1f, 0f).apply {
+            startOffset = 900
+            duration = 500
+            setAnimationListener(object : android.view.animation.Animation.AnimationListener {
+                override fun onAnimationEnd(a: android.view.animation.Animation) { focusRing.visibility = View.GONE }
+                override fun onAnimationRepeat(a: android.view.animation.Animation) {}
+                override fun onAnimationStart(a: android.view.animation.Animation) {}
+            })
+        }
+        focusRing.startAnimation(fade)
+        applyRepeating()
+    }
+
+    private fun applyRepeating() {
+        val device = camera ?: return
+        val sess = session ?: return
+        try {
+            sess.setRepeatingRequest(buildRequest(device, if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).build(), null, handler)
+        } catch (e: Exception) {
+            log("applyRepeating fail ${e.message}")
+        }
+    }
+
+    // ---------------------------------------------------------------- zoom
+
+    private fun setZoomLevel(level: Float) {
+        // stock Honor behavior: zoom / lens changes are allowed mid-recording
+        if (!facingBack) {
+            val lens = currentLens ?: return
+            zoom = level.coerceIn(maxOf(lens.zMin, 0.5f), lens.zMax)
+            zoomLevel = level
+            applyRepeating()
+            setPillActive()
+            return
+        }
+        zoomLevel = level
+        if (level < 0.95f && ultraLens != null) {
+            // 0.7x = the physical ultra-wide lens itself at its own 1x
+            zoom = 1f
+            if (currentLens?.id != ultraLens!!.id) {
+                currentLens = ultraLens
+                closeCameraOnly()
+                openCamera()
+            } else applyRepeating()
+        } else {
+            val main = mainLens0 ?: mainLens ?: return
+            zoom = level.coerceIn(maxOf(main.zMin, 0.5f), main.zMax)
+            if (currentLens?.id != main.id) {
+                currentLens = main
+                closeCameraOnly()
+                openCamera()
+            } else applyRepeating()
+        }
+        setPillActive()
+    }
+
+    private fun setPillActive() {
+        pill.setActive(zoomLevel)
+    }
+
+    private fun switchCamera() {
+        // flip is also allowed mid-recording (recorder surface survives the lens swap)
+        facingBack = !facingBack
+        if (facingBack) {
+            currentLens = mainLens0 ?: mainLens
+        } else {
+            val cm = getSystemService(CameraManager::class.java)
+            val front = cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+            }
+            if (front == null) { facingBack = true; toast("No front camera"); return }
+            currentLens = Lens(front, 0f, 0L, 0, 1f, 8f)
+        }
+        zoom = 1f; zoomLevel = 1f
+        closeCameraOnly()
+        openCamera()
+        pill.setLevels(levels())
+        setPillActive()
+    }
+
+    // ---------------------------------------------------------------- quality
+
+    private fun cycleRes() {
+        if (recording) { toast("Stop recording to change resolution"); return }
+        recovery = 0
+        val order = listOf(QRes.UHD, QRes.QHD, QRes.FHD)
+        var i = order.indexOf(qres)
+        repeat(3) {
+            i = (i + 1) % order.size
+            val candidate = order[i]
+            if (candidate == QRes.UHD && fps == 60) return@repeat
+            if (candidate.long > (currentLens?.maxOut ?: 3840) && (currentLens?.maxOut ?: 0) > 0) {
+                toast("${candidate.label} not supported by this lens")
+                return@repeat
+            }
+            qres = candidate
+            updateQualityText()
+            rebuildSession()
+            return
+        }
+    }
+
+    private fun cycleFps() {
+        if (recording) { toast("Stop recording to change frame rate"); return }
+        recovery = 0
+        fps = if (fps == 60) 30 else 60
+        if (fps == 60 && qres == QRes.UHD) {
+            qres = QRes.QHD
+            toast("4K 60 unavailable — 2K 60 selected")
+        }
+        updateQualityText()
+        rebuildSession()
+    }
+
+    private fun updateQualityText() {
+        resTv.text = qres.label
+        fpsTv.text = fps.toString()
+    }
+
+    // ---------------------------------------------------------------- recording
+
+    private fun startRecording() {
+        val device = camera ?: return
+        val psurf = previewSurface ?: return
+        val portrait = isPortrait()
+        var w = if (portrait) qres.short else qres.long
+        var h = if (portrait) qres.long else qres.short
+        // snap to a size this lens actually supports for recording
+        try {
+            val sizes = currentChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaRecorder::class.java)
+            if (!sizes.isNullOrEmpty()) {
+                val target = sizes.filter { maxOf(it.width, it.height) <= maxOf(w, h) }
+                    .maxByOrNull { it.width.toLong() * it.height }
+                if (target != null && target.width != w) { w = target.width; h = target.height }
+                log("recSize ${w}x$h of ${sizes.joinToString { "${it.width}x${it.height}" }.take(200)}")
+            }
+        } catch (_: Exception) {}
+        val bitrate = when (qres) { QRes.UHD -> 40_000_000; QRes.QHD -> 20_000_000; QRes.FHD -> 16_000_000 }
+        try {
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, "VID_$ts.mp4")
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/Camera")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: run {
+                toast("MediaStore insert failed"); return
+            }
+            mediaUri = uri
+            val pfd = contentResolver.openFileDescriptor(uri, "w") ?: run { toast("Open file failed"); return }
+            val rec = MediaRecorder()
+            recorder = rec
+            var hasAudio = true
+            try {
+                rec.setAudioSource(MediaRecorder.AudioSource.MIC)
+            } catch (e: Exception) {
+                log("audio unavailable ${e.message}")
+                hasAudio = false
+            }
+            rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            rec.setOutputFile(pfd.fileDescriptor)
+            rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            if (hasAudio) {
+                rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                rec.setAudioEncodingBitRate(128000)
+                rec.setAudioSamplingRate(44100)
+            }
+            rec.setVideoSize(w, h)
+            rec.setVideoFrameRate(fps)
+            rec.setVideoEncodingBitRate(bitrate)
+            rec.setOrientationHint(orientationHint())
+            rec.prepare()
+            recordSurface = rec.surface
+
+            try { session?.close() } catch (_: Exception) {}
+            session = null
+
+            device.createCaptureSession(listOf(psurf, recordSurface), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(sess: CameraCaptureSession) {
+                    session = sess
+                    try {
+                        sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), null, handler)
+                        rec.start()
+                        recording = true
+                        recordStart = System.currentTimeMillis()
+                        shutter.recording = true
+                        shutter.invalidate()
+                        timerTv.visibility = View.VISIBLE
+                        handler.post(timerTick)
+                        log("REC ${w}x$h@$fps ${qres.label} lens=${currentLens?.id}")
+                    } catch (e: Exception) {
+                        log("rec start fail ${e.message}")
+                        toast("Record failed")
+                        cleanupRecorder()
+                        createPreviewSession()
+                    }
+                }
+                override fun onConfigureFailed(sess: CameraCaptureSession) {
+                    log("REC CONFIG FAILED ${w}x$h@$fps")
+                    toast("${qres.label} ${fps}fps record unsupported")
+                    cleanupRecorder()
+                    downgrade()
+                }
+            }, handler)
+        } catch (e: Exception) {
+            log("startRecording fail ${e.javaClass.simpleName} ${e.message}")
+            toast("Record failed: ${e.message}")
+            cleanupRecorder()
+        }
+    }
+
+    private val timerTick = object : Runnable {
+        override fun run() {
+            if (!recording) return
+            val s = (System.currentTimeMillis() - recordStart) / 1000
+            timerTv.text = String.format(Locale.US, "● %02d:%02d", s / 60, s % 60)
+            handler.postDelayed(this, 500)
+        }
+    }
+
+    private fun stopRecording() {
+        try { recorder?.stop(); log("STOP ok $mediaUri") } catch (e: Exception) {
+            log("stop fail ${e.message}")
+            try { mediaUri?.let { contentResolver.delete(it, null, null) } } catch (_: Exception) {}
+        }
+        try {
+            val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+            mediaUri?.let { contentResolver.update(it, v, null, null) }
+        } catch (_: Exception) {}
+        cleanupRecorder()
+        createPreviewSession()
+        loadThumb()
+    }
+
+    private fun cleanupRecorder() {
+        try { recorder?.release() } catch (_: Exception) {}
+        recorder = null
+        recordSurface = null
+        mediaUri = null
+        recording = false
+        shutter.recording = false
+        shutter.invalidate()
+        timerTv.visibility = View.GONE
+    }
+
+    private fun orientationHint(): Int {
+        val rot = displayRotationDegrees()
+        return if (facingBack) (sensorOrientation - rot + 360) % 360
+        else (sensorOrientation + rot) % 360
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayRotationDegrees(): Int = when (windowManager.defaultDisplay.rotation) {
+        Surface.ROTATION_90 -> 90
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+
+    private fun openGallery() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "images/*")
+            })
+        } catch (_: Exception) { toast("No gallery app") }
+    }
+
+    private fun loadThumb() {
+        try {
+            val cursor = contentResolver.query(
+                MediaStore.Files.getContentUri("external"),
+                arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.MEDIA_TYPE),
+                "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf("%DCIM/Camera%"),
+                "${MediaStore.Files.FileColumns.DATE_ADDED} DESC LIMIT 1"
+            ) ?: return
+            var id = -1L
+            var type = 0
+            if (cursor.moveToFirst()) { id = cursor.getLong(0); type = cursor.getInt(1) }
+            cursor.close()
+            if (id < 0) return
+            val base = if (type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO)
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val bmp = contentResolver.loadThumbnail(base.buildUpon().appendPath(id.toString()).build(), Size(d(96f), d(96f)), null)
+            thumb.setImageBitmap(bmp)
+            thumb.clearColorFilter()
+        } catch (_: Exception) {}
+    }
+
+    private fun teardown() {
+        if (recording) cleanupRecorder()
+        closeCameraOnly()
+    }
+
+    // ---------------------------------------------------------------- misc UI
+
+    private fun toast(msg: String) {
+        val tv = TextView(this).apply {
+            text = msg
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(d(18f), d(10f), d(18f), d(10f))
+            background = GradientDrawable().apply {
+                cornerRadius = d(22f).toFloat()
+                setColor(Color.parseColor("#CC000000"))
+            }
+        }
+        root.addView(tv, FrameLayout.LayoutParams(-2, -2).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            bottomMargin = d(150f)
+        })
+        val fade = AlphaAnimation(1f, 0f).apply {
+            startOffset = 1600
+            duration = 500
+            setAnimationListener(object : android.view.animation.Animation.AnimationListener {
+                override fun onAnimationEnd(a: android.view.animation.Animation) { root.removeView(tv) }
+                override fun onAnimationRepeat(a: android.view.animation.Animation) {}
+                override fun onAnimationStart(a: android.view.animation.Animation) {}
+            })
+        }
+        tv.startAnimation(fade)
+    }
+
+    // ---------------------------------------------------------------- custom views
+
+    inner class ZoomPillView(ctx: android.content.Context) : View(ctx) {
+        private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#33000000") }
+        private val itemPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#7F000000") }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            textSize = 11f * resources.displayMetrics.density
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+        }
+        private var levels: List<Float> = listOf(1f, 2f)
+        private var active = 1f
+        private val r = RectF()
+
+        fun setLevels(l: List<Float>) {
+            levels = l
+            if (levels.none { abs(it - active) < 0.01f }) active = 1f
+            requestLayout()
+            invalidate()
+        }
+
+        fun setActive(z: Float) {
+            active = z
+            invalidate()
+        }
+
+        private fun label(v: Float): String =
+            if (v < 0.95f) String.format(Locale.US, "%.1f", v) else if (v % 1f == 0f) "${v.toInt()}x" else String.format(Locale.US, "%.1f", v)
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = d(40f) * levels.size + d(12f)
+            setMeasuredDimension(w, MeasureSpec.getSize(heightMeasureSpec))
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val h = height.toFloat()
+            r.set(0f, 0f, width.toFloat(), h)
+            canvas.drawRoundRect(r, h / 2, h / 2, bgPaint)
+            if (levels.isEmpty()) return
+            val itemW = width.toFloat() / levels.size
+            val i = levels.indexOfFirst { abs(it - active) < 0.01f }
+            if (i >= 0) {
+                val pad = d(3f).toFloat()
+                r.set(i * itemW + pad, pad, (i + 1) * itemW - pad, h - pad)
+                canvas.drawRoundRect(r, (h - 2 * pad) / 2, (h - 2 * pad) / 2, itemPaint)
+            }
+            val fm = textPaint.fontMetrics
+            val ty = h / 2 - (fm.ascent + fm.descent) / 2
+            levels.forEachIndexed { idx, lv ->
+                textPaint.color = if (abs(lv - active) < 0.01f) accent else Color.WHITE
+                canvas.drawText(label(lv), idx * itemW + itemW / 2, ty, textPaint)
+            }
+        }
+
+        override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+            if (ev.action == android.view.MotionEvent.ACTION_UP && levels.isNotEmpty()) {
+                val i = (ev.x / (width.toFloat() / levels.size)).toInt().coerceIn(0, levels.size - 1)
+                setZoomLevel(levels[i])
+            }
+            return true
+        }
+    }
+
+    inner class ShutterView(ctx: android.content.Context) : View(ctx) {
+        var recording = false
+        private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE; strokeWidth = d(3f).toFloat(); color = Color.WHITE
+        }
+        private val inner = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; color = red }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f; val cy = height / 2f
+            val R = minOf(cx, cy) - d(2f)
+            canvas.drawCircle(cx, cy, R - d(1f), ring)
+            if (recording) {
+                val s = R * 0.52f
+                canvas.drawRoundRect(RectF(cx - s, cy - s, cx + s, cy + s), d(6f).toFloat(), d(6f).toFloat(), inner)
+            } else {
+                canvas.drawCircle(cx, cy, R * 0.62f, inner)
+            }
+        }
+    }
+
+}
