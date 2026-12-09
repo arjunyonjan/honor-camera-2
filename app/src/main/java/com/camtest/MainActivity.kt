@@ -20,7 +20,10 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
+import android.media.AudioManager
 import android.media.MediaRecorder
+import android.media.ToneGenerator
+import android.hardware.camera2.CaptureResult
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -220,6 +223,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try { toneGen?.release() } catch (_: Exception) {}
         teardown()
         super.onDestroy()
     }
@@ -321,6 +325,7 @@ class MainActivity : Activity() {
         flashBtn = iv(R.drawable.ic_honor_flash_off, 26f)
         flashBtn.setOnClickListener {
             flashOn = !flashOn
+            sfx(ToneGenerator.TONE_PROP_ACK, 60)
             flashBtn.setColorFilter(if (flashOn) accent else Color.WHITE)
             applyRepeating()
         }
@@ -356,6 +361,7 @@ class MainActivity : Activity() {
             setPadding(d(8f), d(3f), d(8f), d(3f))
             setOnClickListener {
                 stabilize = !stabilize
+                sfx(ToneGenerator.TONE_PROP_ACK, 60)
                 eisBtn.setTextColor(if (stabilize) accent else Color.WHITE)
                 log("stabilize toggle -> $stabilize")
                 applyRepeating()
@@ -376,6 +382,7 @@ class MainActivity : Activity() {
             setPadding(d(8f), d(3f), d(8f), d(3f))
             setOnClickListener {
                 hevc = !hevc
+                sfx(ToneGenerator.TONE_PROP_ACK, 60)
                 codecBtn.text = if (hevc) "HEVC" else "H.264"
                 codecBtn.setTextColor(if (hevc) accent else Color.WHITE)
                 log("encoder -> ${if (hevc) "HEVC" else "H264"}")
@@ -397,6 +404,7 @@ class MainActivity : Activity() {
             setPadding(d(8f), d(3f), d(8f), d(3f))
             setOnClickListener {
                 timerSecs = when (timerSecs) { 0 -> 3; 3 -> 10; else -> 0 }
+                sfx(ToneGenerator.TONE_PROP_ACK, 60)
                 timerBtn.text = if (timerSecs == 0) "TIMER" else "${timerSecs}s"
                 timerBtn.setTextColor(if (timerSecs == 0) Color.WHITE else accent)
                 log("timer -> ${timerSecs}s")
@@ -739,7 +747,7 @@ class MainActivity : Activity() {
                                 try {
                                     val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                                     b.addTarget(r.surface)
-                                    sess.setRepeatingRequest(b.build(), null, handler)
+                                    sess.setRepeatingRequest(b.build(), capCallback, handler)
                                 } catch (e: Exception) { finish(false, device) }
                             }
                             override fun onConfigureFailed(sess: CameraCaptureSession) { finish(false, device) }
@@ -806,7 +814,7 @@ class MainActivity : Activity() {
             override fun onConfigured(sess: CameraCaptureSession) {
                 session = sess
                 try {
-                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), null, handler)
+                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), capCallback, handler)
                     log("record session ok ${currentLens?.id} (recorder kept running)")
                 } catch (e: Exception) {
                     log("record session repeating fail ${e.message}")
@@ -833,7 +841,7 @@ class MainActivity : Activity() {
             override fun onConfigured(sess: CameraCaptureSession) {
                 session = sess
                 try {
-                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_PREVIEW).build(), null, handler)
+                    sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_PREVIEW).build(), capCallback, handler)
                     log("preview ok ${currentLens?.id} buf ${bufW}x$bufH ${qres.label}@$fps")
                 } catch (e: Exception) {
                     log("repeating fail ${e.message}")
@@ -990,6 +998,7 @@ class MainActivity : Activity() {
             focusFy = (y / preview.height).coerceIn(0f, 1f)
         }
         afTrigger = true
+        afBeepPending = true
         log("tapFocus fx=$focusFx fy=$focusFy")
         // ring feedback at the tapped point (root coords)
         val half = d(36f)
@@ -1013,11 +1022,33 @@ class MainActivity : Activity() {
         showEvSlider()
     }
 
+    private var toneGen: ToneGenerator? = null
+    private var afBeepPending = false
+
+    private fun sfx(tone: Int, ms: Int) {
+        try {
+            if (toneGen == null) toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 55)
+            toneGen?.startTone(tone, ms)
+        } catch (_: Exception) {}
+    }
+
+    private val capCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(sess: CameraCaptureSession, req: CaptureRequest, res: android.hardware.camera2.TotalCaptureResult) {
+            if (afBeepPending) {
+                val st = res.get(CaptureResult.CONTROL_AF_STATE)
+                if (st == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED || st == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED) {
+                    afBeepPending = false
+                    sfx(ToneGenerator.TONE_PROP_BEEP, 80)
+                }
+            }
+        }
+    }
+
     private fun applyRepeating() {
         val device = camera ?: return
         val sess = session ?: return
         try {
-            sess.setRepeatingRequest(buildRequest(device, if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).build(), null, handler)
+            sess.setRepeatingRequest(buildRequest(device, if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).build(), capCallback, handler)
         } catch (e: Exception) {
             log("applyRepeating fail ${e.message}")
         }
@@ -1064,6 +1095,7 @@ class MainActivity : Activity() {
         // Flip needs a new orientation hint, which a running recorder cannot take;
         // zoom lens swaps (same facing) remain allowed mid-recording.
         if (recording) { toast("Stop recording to flip camera"); return }
+        sfx(ToneGenerator.TONE_PROP_ACK, 60)
         facingBack = !facingBack
         if (facingBack) {
             currentLens = mainLens0 ?: mainLens
@@ -1223,7 +1255,7 @@ class MainActivity : Activity() {
                 override fun onConfigured(sess: CameraCaptureSession) {
                     session = sess
                     try {
-                        sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), null, handler)
+                        sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), capCallback, handler)
                         rec.start()
                         recording = true
                         starting = false
@@ -1236,8 +1268,10 @@ class MainActivity : Activity() {
                         pauseBtn.visibility = View.VISIBLE
                         handler.post(timerTick)
                         log("REC ${w}x$h@$fps ${qres.label} lens=${currentLens?.id}")
+                        sfx(ToneGenerator.TONE_PROP_BEEP, 150)
                     } catch (e: Exception) {
                         log("rec start fail ${e.message}")
+                        sfx(ToneGenerator.TONE_PROP_NACK, 200)
                         toast("Record failed")
                         starting = false
                         abandonPending()
@@ -1273,6 +1307,7 @@ class MainActivity : Activity() {
                 startNow()
             } else {
                 timerTv.text = countLeft.toString()
+                sfx(ToneGenerator.TONE_PROP_BEEP, 90)
                 handler.postDelayed(this, 1000)
             }
         }
@@ -1319,6 +1354,7 @@ class MainActivity : Activity() {
             val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
             mediaUri?.let { contentResolver.update(it, v, null, null) }
         } catch (_: Exception) {}
+        sfx(ToneGenerator.TONE_PROP_BEEP2, 150)
         cleanupRecorder()
         createPreviewSession()
         loadThumb()
@@ -1496,6 +1532,7 @@ class MainActivity : Activity() {
             if (ev.action == android.view.MotionEvent.ACTION_UP && levels.isNotEmpty()) {
                 val i = (ev.x / (width.toFloat() / levels.size)).toInt().coerceIn(0, levels.size - 1)
                 setZoomLevel(levels[i])
+                sfx(ToneGenerator.TONE_PROP_ACK, 60)
             }
             return true
         }

@@ -11,6 +11,7 @@ Video-only stock-style camera for Honor 90 (`com.honor.camera2`), built with Cam
 - Pause/resume while recording; front preview mirrored like stock
 - HEVC/H.264 chip (HEVC at 0.6x bitrate, auto-fallback), self-timer chip (3s/10s, tap shutter to cancel)
 - Long-press preview = AE/AF lock, tap unlocks
+- Stock-style SFX: record start/stop beeps, AF-lock beep, countdown ticks, soft UI taps
 - Tap-to-focus with focus ring
 
 Build (Helios lane): `./gradlew assembleDebug` with `JAVA_HOME=/home/arjun/jdk-17.0.21+9`,
