@@ -106,6 +106,7 @@ class MainActivity : Activity() {
     private var recorder: MediaRecorder? = null
     private var mediaUri: Uri? = null
     private var recording = false
+    private var starting = false
     private var recordStart = 0L
     private var recovery = 0
     private var opening = false
@@ -186,6 +187,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (preview.isAvailable && camera == null) openCamera()
+        loadThumb()
     }
 
     override fun onPause() {
@@ -569,6 +571,7 @@ class MainActivity : Activity() {
             opening = false
             log("openCamera fail ${e.message}")
         }
+        handler.postDelayed({ opening = false }, 4000)
     }
 
     private fun fallbackLens(failedId: String) {
@@ -1001,11 +1004,14 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- recording
 
     private fun startRecording() {
-        val device = camera ?: return
-        val psurf = previewSurface ?: return
-        val portrait = isPortrait()
-        var w = if (portrait) qres.short else qres.long
-        var h = if (portrait) qres.long else qres.short
+        if (starting || recording) return
+        starting = true
+        val device = camera ?: run { starting = false; return }
+        val psurf = previewSurface ?: run { starting = false; return }
+        // Always encode landscape; rotation is carried by the orientation hint.
+        // Portrait-encoded frames PLUS a 90-degree hint display sideways in players.
+        var w = qres.long
+        var h = qres.short
         // snap to a size this lens actually supports for recording
         try {
             val sizes = currentChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -1014,7 +1020,7 @@ class MainActivity : Activity() {
                 val target = sizes.filter { maxOf(it.width, it.height) <= maxOf(w, h) }
                     .maxByOrNull { it.width.toLong() * it.height }
                 if (target != null && target.width != w) { w = target.width; h = target.height }
-                log("recSize ${w}x$h of ${sizes.joinToString { "${it.width}x${it.height}" }.take(200)}")
+                log("recSize ${w}x$h")
             }
         } catch (_: Exception) {}
         val bitrate = when (qres) { QRes.UHD -> 40_000_000; QRes.QHD -> 20_000_000; QRes.FHD -> 16_000_000 }
@@ -1027,10 +1033,10 @@ class MainActivity : Activity() {
                 put(MediaStore.Video.Media.IS_PENDING, 1)
             }
             val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: run {
-                toast("MediaStore insert failed"); return
+                starting = false; toast("MediaStore insert failed"); return
             }
             mediaUri = uri
-            val pfd = contentResolver.openFileDescriptor(uri, "w") ?: run { toast("Open file failed"); return }
+            val pfd = contentResolver.openFileDescriptor(uri, "w") ?: run { starting = false; toast("Open file failed"); return }
             val rec = MediaRecorder()
             recorder = rec
             var hasAudio = true
@@ -1039,6 +1045,7 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 log("audio unavailable ${e.message}")
                 hasAudio = false
+                try { rec.reset() } catch (_: Exception) {}
             }
             rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -1055,6 +1062,7 @@ class MainActivity : Activity() {
             rec.setOrientationHint(orientationHint())
             rec.prepare()
             recordSurface = rec.surface
+            try { pfd.close() } catch (_: Exception) {}
 
             try { session?.close() } catch (_: Exception) {}
             session = null
@@ -1066,6 +1074,7 @@ class MainActivity : Activity() {
                         sess.setRepeatingRequest(buildRequest(device, CameraDevice.TEMPLATE_RECORD).build(), null, handler)
                         rec.start()
                         recording = true
+                        starting = false
                         recordStart = System.currentTimeMillis()
                         shutter.recording = true
                         shutter.invalidate()
@@ -1075,6 +1084,8 @@ class MainActivity : Activity() {
                     } catch (e: Exception) {
                         log("rec start fail ${e.message}")
                         toast("Record failed")
+                        starting = false
+                        abandonPending()
                         cleanupRecorder()
                         createPreviewSession()
                     }
@@ -1082,6 +1093,8 @@ class MainActivity : Activity() {
                 override fun onConfigureFailed(sess: CameraCaptureSession) {
                     log("REC CONFIG FAILED ${w}x$h@$fps")
                     toast("${qres.label} ${fps}fps record unsupported")
+                    starting = false
+                    abandonPending()
                     cleanupRecorder()
                     downgrade()
                 }
@@ -1089,6 +1102,8 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             log("startRecording fail ${e.javaClass.simpleName} ${e.message}")
             toast("Record failed: ${e.message}")
+            starting = false
+            abandonPending()
             cleanupRecorder()
         }
     }
@@ -1114,6 +1129,11 @@ class MainActivity : Activity() {
         cleanupRecorder()
         createPreviewSession()
         loadThumb()
+    }
+
+    /** Deletes the still-pending MediaStore entry of an abandoned recording. */
+    private fun abandonPending() {
+        try { mediaUri?.let { contentResolver.delete(it, null, null) } } catch (_: Exception) {}
     }
 
     private fun cleanupRecorder() {
@@ -1173,7 +1193,23 @@ class MainActivity : Activity() {
     }
 
     private fun teardown() {
-        if (recording) cleanupRecorder()
+        if (recording) {
+            // finalize properly: release()-without-stop corrupts the file and
+            // leaves a stuck IS_PENDING row, both invisible-but-wrong forever
+            try { recorder?.stop(); log("STOP ok (teardown) $mediaUri") } catch (e: Exception) {
+                log("teardown stop fail ${e.message}")
+                abandonPending()
+            }
+            try {
+                val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                mediaUri?.let { contentResolver.update(it, v, null, null) }
+            } catch (_: Exception) {}
+            cleanupRecorder()
+        } else if (starting) {
+            starting = false
+            abandonPending()
+            cleanupRecorder()
+        }
         closeCameraOnly()
     }
 
