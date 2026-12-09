@@ -100,6 +100,7 @@ class MainActivity : Activity() {
     private var eisEchoLogged = false
     private var eisOffCount = 0
     private var eisDropped = false
+    private var recRetry = false
     private var oisOn = false
     private var focusFx = -1f
     private var focusFy = -1f
@@ -1229,6 +1230,7 @@ class MainActivity : Activity() {
     private fun cycleFps() {
         if (recording) { toast("Stop recording to change frame rate"); return }
         recovery = 0
+        eisDropped = false; eisOffCount = 0; recRetry = false
         fps = if (fps == 60) 30 else 60
         if (fps == 60 && qres == QRes.UHD) {
             qres = QRes.QHD
@@ -1349,6 +1351,7 @@ class MainActivity : Activity() {
                         rec.start()
                         recording = true
                         starting = false
+                        recRetry = false
                         recordStart = System.currentTimeMillis()
                         shutter.recording = true
                         shutter.invalidate()
@@ -1371,11 +1374,20 @@ class MainActivity : Activity() {
                 }
                 override fun onConfigureFailed(sess: CameraCaptureSession) {
                     log("REC CONFIG FAILED ${w}x$h@$fps")
-                    toast("${qres.label} ${fps}fps record unsupported")
                     starting = false
                     abandonPending()
                     cleanupRecorder()
-                    downgrade()
+                    if (fps == 60 && !recRetry) {
+                        recRetry = true
+                        fps = 30
+                        updateQualityText()
+                        toast("60fps record unsupported — retrying 30fps")
+                        log("rec auto-retry at 30fps")
+                        startNow()
+                    } else {
+                        toast("${qres.label} ${fps}fps record unsupported")
+                        downgrade()
+                    }
                 }
             }, handler)
         } catch (e: Exception) {

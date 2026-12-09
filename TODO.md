@@ -6,6 +6,7 @@
 - [ ] 0.7 <-> 1x lens swap while recording keeps one continuous file
 - [ ] Pinch zoom crossing lenses, EV slider, EIS chip, pause/resume, timer countdown
 - [ ] HEVC chip records playable file
+- [ ] EIS: `EIS echo=` line in result.txt; auto-drop toast at 60fps if HAL ignores EIS
 
 ## Enhancements backlog
 - [ ] Slow-motion (720p120/240) — needs high-speed constrained session
