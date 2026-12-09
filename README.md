@@ -9,6 +9,8 @@ Video-only stock-style camera for Honor 90 (`com.honor.camera2`), built with Cam
   to third-party apps, so lenses are verified by an actual frame probe at startup.
 - EIS video stabilization toggle (`EIS` chip, this device has no OIS)
 - Pause/resume while recording; front preview mirrored like stock
+- HEVC/H.264 chip (HEVC at 0.6x bitrate, auto-fallback), self-timer chip (3s/10s, tap shutter to cancel)
+- Long-press preview = AE/AF lock, tap unlocks
 - Tap-to-focus with focus ring
 
 Build (Helios lane): `./gradlew assembleDebug` with `JAVA_HOME=/home/arjun/jdk-17.0.21+9`,

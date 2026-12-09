@@ -86,6 +86,8 @@ class MainActivity : Activity() {
     private lateinit var timerTv: TextView
     private lateinit var eisBtn: TextView
     private lateinit var pauseBtn: TextView
+    private lateinit var codecBtn: TextView
+    private lateinit var timerBtn: TextView
 
     private var qres: QRes = QRes.QHD
     private var fps = 60
@@ -116,6 +118,11 @@ class MainActivity : Activity() {
     private var paused = false
     private var pauseStart = 0L
     private var pausedTotal = 0L
+    private var hevc = false
+    private var timerSecs = 0
+    private var countLeft = 0
+    private var counting = false
+    private var aeLocked = false
     private var recovery = 0
     private var opening = false
 
@@ -290,12 +297,22 @@ class MainActivity : Activity() {
                 android.view.MotionEvent.ACTION_UP -> {
                     val quick = android.os.SystemClock.uptimeMillis() - downAt < 300
                     val still = Math.hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()) < d(24f)
-                    if (single && quick && still) tapFocus(ev.x, ev.y)
+                    if (single && quick && still) {
+                        if (aeLocked) { aeLocked = false; log("AE/AF unlock by tap"); applyRepeating() }
+                        else tapFocus(ev.x, ev.y)
+                    }
                     single = false; startSpan = 0f
                     true
                 }
                 else -> true
             }
+        }
+        preview.setOnLongClickListener {
+            aeLocked = !aeLocked
+            log("AE/AF lock -> $aeLocked")
+            toast(if (aeLocked) "AE/AF locked" else "AE/AF unlocked")
+            applyRepeating()
+            true
         }
 
         topBar = FrameLayout(this)
@@ -345,6 +362,47 @@ class MainActivity : Activity() {
             }
         }
         root.addView(eisBtn, FrameLayout.LayoutParams(-2, -2))
+
+        codecBtn = TextView(this).apply {
+            text = "H.264"
+            textSize = 11f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = d(11f).toFloat()
+                setColor(Color.parseColor("#55000000"))
+            }
+            setPadding(d(8f), d(3f), d(8f), d(3f))
+            setOnClickListener {
+                hevc = !hevc
+                codecBtn.text = if (hevc) "HEVC" else "H.264"
+                codecBtn.setTextColor(if (hevc) accent else Color.WHITE)
+                log("encoder -> ${if (hevc) "HEVC" else "H264"}")
+                if (recording) toast("Codec applies to next recording")
+            }
+        }
+        root.addView(codecBtn, FrameLayout.LayoutParams(-2, -2))
+
+        timerBtn = TextView(this).apply {
+            text = "TIMER"
+            textSize = 11f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = GradientDrawable().apply {
+                cornerRadius = d(11f).toFloat()
+                setColor(Color.parseColor("#55000000"))
+            }
+            setPadding(d(8f), d(3f), d(8f), d(3f))
+            setOnClickListener {
+                timerSecs = when (timerSecs) { 0 -> 3; 3 -> 10; else -> 0 }
+                timerBtn.text = if (timerSecs == 0) "TIMER" else "${timerSecs}s"
+                timerBtn.setTextColor(if (timerSecs == 0) Color.WHITE else accent)
+                log("timer -> ${timerSecs}s")
+            }
+        }
+        root.addView(timerBtn, FrameLayout.LayoutParams(-2, -2))
 
         pauseBtn = TextView(this).apply {
             text = "\u275A\u275A"
@@ -464,6 +522,12 @@ class MainActivity : Activity() {
         }
         (eisBtn.layoutParams as FrameLayout.LayoutParams).apply {
             leftMargin = d(19f); topMargin = topBarH - d(48f) + d(40f)
+        }
+        (codecBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(68f)
+        }
+        (timerBtn.layoutParams as FrameLayout.LayoutParams).apply {
+            leftMargin = d(19f); topMargin = topBarH - d(48f) + d(96f)
         }
 
         (pill.layoutParams as FrameLayout.LayoutParams).apply {
@@ -803,6 +867,12 @@ class MainActivity : Activity() {
         if (evComp != 0) {
             try { b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evComp.coerceIn(evLo, evHi)) } catch (_: Exception) {}
         }
+        if (aeLocked) {
+            try {
+                b.set(CaptureRequest.CONTROL_AE_LOCK, true)
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            } catch (_: Exception) {}
+        }
         // tap-to-focus: AF region only (this HAL reports maxRegions AF=1, AE=0)
         if (focusFx >= 0f) {
             try {
@@ -1053,7 +1123,36 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- recording
 
+    private fun hevcSupported(w: Int, h: Int): Boolean {
+        return try {
+            val fmt = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, w, h)
+            fmt.setInteger(android.media.MediaFormat.KEY_BIT_RATE, 10_000_000)
+            fmt.setInteger(android.media.MediaFormat.KEY_FRAME_RATE, fps)
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).findEncoderForFormat(fmt) != null
+        } catch (_: Exception) { false }
+    }
+
     private fun startRecording() {
+        if (counting) {
+            counting = false
+            handler.removeCallbacks(countdownTick)
+            timerTv.visibility = View.GONE
+            log("countdown cancelled")
+            return
+        }
+        if (timerSecs > 0) {
+            counting = true
+            countLeft = timerSecs
+            timerTv.visibility = View.VISIBLE
+            timerTv.text = countLeft.toString()
+            handler.postDelayed(countdownTick, 1000)
+            log("countdown start ${timerSecs}s")
+            return
+        }
+        startNow()
+    }
+
+    private fun startNow() {
         if (starting || recording) return
         starting = true
         val device = camera ?: run { starting = false; return }
@@ -1073,7 +1172,10 @@ class MainActivity : Activity() {
                 log("recSize ${w}x$h")
             }
         } catch (_: Exception) {}
-        val bitrate = when (qres) { QRes.UHD -> 40_000_000; QRes.QHD -> 20_000_000; QRes.FHD -> 16_000_000 }
+        val baseBitrate = when (qres) { QRes.UHD -> 40_000_000; QRes.QHD -> 20_000_000; QRes.FHD -> 16_000_000 }
+        val useHevc = hevc && hevcSupported(w, h)
+        if (hevc && !useHevc) { log("HEVC unsupported at ${w}x$h@$fps - H264 fallback"); toast("HEVC unavailable here - H.264") }
+        val bitrate = if (useHevc) (baseBitrate * 0.6).toInt() else baseBitrate
         try {
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
             val values = ContentValues().apply {
@@ -1100,7 +1202,7 @@ class MainActivity : Activity() {
             rec.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             rec.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             rec.setOutputFile(pfd.fileDescriptor)
-            rec.setVideoEncoder(MediaRecorder.VideoEncoder.H264)
+            rec.setVideoEncoder(if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
             if (hasAudio) {
                 rec.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
                 rec.setAudioEncodingBitRate(128000)
@@ -1158,6 +1260,21 @@ class MainActivity : Activity() {
             starting = false
             abandonPending()
             cleanupRecorder()
+        }
+    }
+
+    private val countdownTick = object : Runnable {
+        override fun run() {
+            if (!counting) return
+            countLeft--
+            if (countLeft <= 0) {
+                counting = false
+                timerTv.visibility = View.GONE
+                startNow()
+            } else {
+                timerTv.text = countLeft.toString()
+                handler.postDelayed(this, 1000)
+            }
         }
     }
 
